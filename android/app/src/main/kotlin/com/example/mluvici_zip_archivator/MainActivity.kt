@@ -18,6 +18,7 @@ class MainActivity : FlutterActivity() {
     private var service: ZipOperationService? = null
     private var ttsManager: TtsManager? = null
     private var accessibilityDetector: AccessibilityDetector? = null
+    private var destroyed = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -47,20 +48,51 @@ class MainActivity : FlutterActivity() {
             val tm = ttsManager!!
             val ad = accessibilityDetector!!
             when (call.method) {
-                "initialize" -> tm.initialize { status -> result.success(mapOf("status" to status.name, "info" to tm.getStatusMap())) }
-                "speak" -> { val text = call.argument<String>("text") ?: ""; val priority = call.argument<Int>("priority") ?: 0; val interrupt = call.argument<Boolean>("interrupt") ?: false; if (ad.hasSpokenService()) result.success(false) else { tm.speak(text, priority, interrupt); result.success(true) } }
+                "initialize" -> tm.initialize { status ->
+                    if (!destroyed) result.success(mapOf("status" to status.name, "info" to tm.getStatusMap()))
+                }
+                "speak" -> {
+                    val text = call.argument<String>("text") ?: ""
+                    val priority = call.argument<Int>("priority") ?: 0
+                    val interrupt = call.argument<Boolean>("interrupt") ?: false
+                    result.success(tm.speak(text, priority, interrupt))
+                }
                 "stop" -> { tm.stop(); result.success(null) }
                 "setLanguage" -> { val tag = call.argument<String>("language") ?: "cs-CZ"; result.success(tm.setLanguage(tag).name) }
-                "setMode" -> { tm.setMode(call.argument<String>("mode") ?: "auto"); result.success(null) }
-                "getStatus" -> { result.success(mapOf("accessibilitySpoken" to ad.hasSpokenService(), "tts" to tm.getStatusMap())) }
+                "setMode" -> {
+                    ad.refresh()
+                    tm.setScreenReaderActive(ad.hasSpokenService())
+                    tm.setMode(call.argument<String>("mode") ?: "auto")
+                    result.success(null)
+                }
+                "getStatus" -> {
+                    ad.refresh()
+                    result.success(mapOf(
+                        "accessibilitySpoken" to ad.hasSpokenService(),
+                        "tts" to tm.getStatusMap()
+                    ))
+                }
                 else -> result.notImplemented()
             }
         }
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        destroyed = true
+        accessibilityDetector?.stop()
         ttsManager?.shutdown()
+        super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        accessibilityDetector?.start()
+        ttsManager?.setScreenReaderActive(accessibilityDetector?.hasSpokenService() ?: false)
+    }
+
+    override fun onPause() {
+        accessibilityDetector?.stop()
+        super.onPause()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

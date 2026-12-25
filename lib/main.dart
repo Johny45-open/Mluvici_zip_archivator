@@ -1,11 +1,13 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'services/announcement_service.dart';
+
 const _zip = MethodChannel('mluvici_zip/zip');
 const _events = EventChannel('mluvici_zip/events');
-
 class ConflictEvent {
   final String operationId;
   final String conflictId;
@@ -121,19 +123,23 @@ class HomeScreen extends StatefulWidget {
   @override State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   String _status = 'Připraveno';
   final List<ConflictEvent> _queue = [];
   bool _busy = false;
   final Set<String> _cancelledOperations = <String>{};
+  late final AnnouncementService _announcement;
 
   @override
   void initState() {
     super.initState();
+    _announcement = AnnouncementService.instance;
+    WidgetsBinding.instance.addObserver(this);
     final s = widget.eventStream ?? _events.receiveBroadcastStream();
     s.listen((e) {
       try {
         final m = Map<String, dynamic>.from(e as Map);
+        _announcement.handleZipEvent(m);
         if (m['status'] == 'conflict') {
           final opId = m['operationId'].toString();
           if (_cancelledOperations.contains(opId)) return;
@@ -176,6 +182,21 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _announcement.stop();
+    } else if (state == AppLifecycleState.resumed) {
+      _announcement.refreshStatus();
+    }
+  }
+
+  @override
   Widget build(BuildContext c) {
     return Scaffold(
       appBar: AppBar(title: const Text('Mluvící ZIP archivátor')),
@@ -196,7 +217,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-void main() { WidgetsFlutterBinding.ensureInitialized(); runApp(const ProviderScope(child: MyApp())); }
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await AnnouncementService.instance.initialize();
+  runApp(const ProviderScope(child: MyApp()));
+}
 
 class MyApp extends StatelessWidget { const MyApp({super.key}); @override Widget build(BuildContext c) => MaterialApp(title:'Mluvící ZIP archivátor', home: const HomeScreen()); }
 

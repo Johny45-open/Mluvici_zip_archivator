@@ -5,49 +5,155 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import java.util.LinkedList
+import java.util.concurrent.atomic.AtomicLong
 
-class TtsManager(private val context: Context) {
+interface TtsEngine {
+    fun initialize(onInit: (Int) -> Unit, utteranceListener: UtteranceListener)
+    fun speak(text: String, utteranceId: String?): Int
+    fun stop(): Int
+    fun shutdown()
+    fun isLanguageAvailable(locale: Locale): Int
+    fun setLanguage(locale: Locale): Int
+    fun setOnUtteranceProgressListener(listener: UtteranceListener?)
+}
+
+interface UtteranceListener {
+    fun onStart(utteranceId: String?)
+    fun onDone(utteranceId: String?)
+    fun onError(utteranceId: String?)
+}
+
+class AndroidTtsEngine(private val context: Context) : TtsEngine {
+    private var tts: TextToSpeech? = null
+    private var forward: UtteranceListener? = null
+
+    override fun initialize(onInit: (Int) -> Unit, utteranceListener: UtteranceListener) {
+        forward = utteranceListener
+        if (tts != null) {
+            onInit(TextToSpeech.SUCCESS)
+            return
+        }
+        tts = TextToSpeech(context) { status -> onInit(status) }
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) { forward?.onStart(utteranceId) }
+            override fun onDone(utteranceId: String?) { forward?.onDone(utteranceId) }
+            override fun onError(utteranceId: String?) { forward?.onError(utteranceId) }
+        })
+    }
+
+    override fun speak(text: String, utteranceId: String?): Int =
+        tts?.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId) ?: TextToSpeech.ERROR
+
+    override fun stop(): Int = tts?.stop() ?: TextToSpeech.ERROR
+
+    override fun shutdown() {
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+    }
+
+    override fun isLanguageAvailable(locale: Locale): Int = tts?.isLanguageAvailable(locale) ?: TextToSpeech.ERROR
+
+    override fun setLanguage(locale: Locale): Int = tts?.setLanguage(locale) ?: TextToSpeech.ERROR
+
+    override fun setOnUtteranceProgressListener(listener: UtteranceListener?) {
+        forward = listener
+    }
+}
+
+class TtsManager internal constructor(private val engine: TtsEngine) {
+    internal constructor(context: Context) : this(AndroidTtsEngine(context))
+
     enum class Status { INITIALIZING, READY, CZECH_UNAVAILABLE, ERROR, STOPPED }
 
-    private var tts: TextToSpeech? = null
+    private val lock = Any()
     private var initialized = false
+    private var initializing = false
     private var initError = false
     private var czechAvailable = false
-    private var mode: String = "auto"
+    private var mode = "auto"
+    private var screenReaderActive = false
     private val queue = LinkedList<String>()
     private var speaking = false
     private var currentUtteranceId: String? = null
     private val listeners = mutableListOf<(Status) -> Unit>()
+    private val initCallbacks = mutableListOf<(Status) -> Unit>()
+    private val utteranceCounter = AtomicLong(0)
 
-    fun addStatusListener(l: (Status) -> Unit) { listeners.add(l) }
+    private val utteranceListener = object : UtteranceListener {
+        override fun onStart(utteranceId: String?) {
+            synchronized(lock) { speaking = true }
+        }
 
-    private fun notify(status: Status) { listeners.forEach { it(status) } }
-
-    fun initialize(onDone: (Status) -> Unit) {
-        if (initialized) { onDone(currentStatus()); return }
-        tts = TextToSpeech(context) { status ->
-            if (status != TextToSpeech.SUCCESS) { initError = true; notify(Status.ERROR); onDone(Status.ERROR); return@TextToSpeech }
-            val engine = tts ?: return@TextToSpeech
-            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) { speaking = true }
-                override fun onDone(utteranceId: String?) { speaking = false; currentUtteranceId = null; processQueue() }
-                override fun onError(utteranceId: String?) { speaking = false; currentUtteranceId = null; notify(Status.ERROR); processQueue() }
-            })
-            val locale = Locale("cs", "CZ")
-            val avail = engine.isLanguageAvailable(locale)
-            czechAvailable = avail >= TextToSpeech.LANG_AVAILABLE
-            val setRes = engine.setLanguage(locale)
-            if (!czechAvailable || setRes == TextToSpeech.LANG_MISSING_DATA || setRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                czechAvailable = false
+        override fun onDone(utteranceId: String?) {
+            synchronized(lock) {
+                if (currentUtteranceId == utteranceId) {
+                    speaking = false
+                    currentUtteranceId = null
+                }
             }
-            initialized = true
-            val st = if (czechAvailable) Status.READY else Status.CZECH_UNAVAILABLE
-            notify(st)
-            onDone(st)
+            processQueue()
+        }
+
+        override fun onError(utteranceId: String?) {
+            synchronized(lock) {
+                if (currentUtteranceId == utteranceId) {
+                    speaking = false
+                    currentUtteranceId = null
+                }
+                notifyLocked(Status.ERROR)
+            }
+            processQueue()
         }
     }
 
-    fun currentStatus(): Status = when {
+    fun addStatusListener(listener: (Status) -> Unit) { listeners.add(listener) }
+
+    private fun notify(status: Status) {
+        val snapshot = synchronized(lock) { listeners.toList() }
+        snapshot.forEach { listener -> listener(status) }
+    }
+
+    private fun notifyLocked(status: Status) { listeners.forEach { it(status) } }
+
+    fun initialize(onDone: (Status) -> Unit) {
+        synchronized(lock) {
+            if (initialized) { onDone(currentStatusLocked()); return }
+            if (initializing) { initCallbacks.add(onDone); return }
+            initializing = true
+            initCallbacks.add(onDone)
+        }
+        engine.initialize({ status -> onTtsInitialized(status) }, utteranceListener)
+    }
+
+    private fun onTtsInitialized(status: Int) {
+        val st: Status
+        val callbacks: List<(Status) -> Unit>
+        synchronized(lock) {
+            initializing = false
+            if (status != TextToSpeech.SUCCESS) {
+                initError = true
+                initialized = true
+                st = Status.ERROR
+            } else {
+                val avail = engine.isLanguageAvailable(Locale("cs", "CZ"))
+                czechAvailable = avail >= TextToSpeech.LANG_AVAILABLE
+                val setRes = engine.setLanguage(Locale("cs", "CZ"))
+                if (setRes != TextToSpeech.SUCCESS) czechAvailable = false
+                initialized = true
+                initError = false
+                st = if (czechAvailable) Status.READY else Status.CZECH_UNAVAILABLE
+            }
+            callbacks = initCallbacks.toList()
+            initCallbacks.clear()
+            notify(st)
+        }
+        callbacks.forEach { it(st) }
+    }
+
+    fun currentStatus(): Status = synchronized(lock) { currentStatusLocked() }
+
+    private fun currentStatusLocked(): Status = when {
         initError -> Status.ERROR
         !initialized -> Status.INITIALIZING
         czechAvailable -> Status.READY
@@ -55,58 +161,124 @@ class TtsManager(private val context: Context) {
     }
 
     fun setLanguage(localeTag: String): Status {
-        val engine = tts ?: return Status.ERROR
         val parts = localeTag.split("-")
-        val loc = if (parts.size >= 2) Locale(parts[0], parts[1]) else Locale(parts[0])
-        val avail = engine.isLanguageAvailable(loc)
-        czechAvailable = avail >= TextToSpeech.LANG_AVAILABLE
-        val setRes = engine.setLanguage(loc)
-        if (setRes == TextToSpeech.LANG_MISSING_DATA || setRes == TextToSpeech.LANG_NOT_SUPPORTED) czechAvailable = false
-        val st = if (czechAvailable) Status.READY else Status.CZECH_UNAVAILABLE
-        notify(st)
-        return st
+        val loc = if (parts.isNotEmpty() && parts[0].isNotEmpty()) {
+            if (parts.size >= 2 && parts[1].isNotEmpty()) Locale(parts[0], parts[1]) else Locale(parts[0])
+        } else { return Status.ERROR }
+        synchronized(lock) {
+            if (!initialized) return Status.ERROR
+            val avail = engine.isLanguageAvailable(loc)
+            czechAvailable = avail >= TextToSpeech.LANG_AVAILABLE
+            val setRes = engine.setLanguage(loc)
+            if (setRes != TextToSpeech.SUCCESS) czechAvailable = false
+            val st = if (czechAvailable) Status.READY else Status.CZECH_UNAVAILABLE
+            notify(st)
+            return st
+        }
     }
 
-    fun setMode(m: String) { mode = m }
+    fun setMode(m: String) {
+        synchronized(lock) { mode = m }
+        if (m == "preferScreenReader" || screenReaderActive) stop()
+    }
 
-    fun speak(text: String, priority: Int = 0, interrupt: Boolean = false) {
-        val engine = tts ?: return
-        if (!initialized || !czechAvailable) return
-        if (interrupt) { engine.stop(); queue.clear(); speaking = false }
-        if (priority > 0) queue.addFirst(text) else queue.addLast(text)
-        processQueue()
+    fun speak(text: String, priority: Int = 0, interrupt: Boolean = false): Boolean {
+        synchronized(lock) {
+            if (!initialized || !czechAvailable) return false
+            if (mode == "preferScreenReader" || screenReaderActive) return false
+            if (interrupt) {
+                engine.stop()
+                queue.clear()
+                speaking = false
+            }
+            if (priority > 0) queue.addFirst(text) else queue.addLast(text)
+            return processQueueLocked()
+        }
+    }
+
+    private fun processQueueLocked(): Boolean {
+        if (speaking) return true
+        val next = queue.poll() ?: return false
+        speaking = true
+        currentUtteranceId = "utt_${utteranceCounter.incrementAndGet()}"
+        val id = currentUtteranceId
+        val res = engine.speak(next, id)
+        if (res != TextToSpeech.SUCCESS) {
+            speaking = false
+            if (currentUtteranceId == id) currentUtteranceId = null
+            notifyLocked(Status.ERROR)
+            processQueueLocked()
+            return false
+        }
+        return true
     }
 
     private fun processQueue() {
-        val engine = tts ?: return
-        if (speaking) return
-        val next = queue.poll() ?: return
-        speaking = true
-        currentUtteranceId = "utt_${System.currentTimeMillis()}"
-        engine.speak(next, TextToSpeech.QUEUE_FLUSH, null, currentUtteranceId)
+        val next: String
+        val id: String
+        synchronized(lock) {
+            if (speaking) return
+            val polled = queue.poll() ?: return
+            next = polled
+            speaking = true
+            id = "utt_${utteranceCounter.incrementAndGet()}"
+            currentUtteranceId = id
+        }
+        val res = engine.speak(next, id)
+        if (res != TextToSpeech.SUCCESS) {
+            synchronized(lock) {
+                speaking = false
+                if (currentUtteranceId == id) currentUtteranceId = null
+            }
+            notify(Status.ERROR)
+            processQueue()
+            return
+        }
     }
 
     fun stop() {
-        tts?.stop()
-        queue.clear()
-        speaking = false
-        currentUtteranceId = null
+        synchronized(lock) {
+            engine.stop()
+            queue.clear()
+            speaking = false
+            currentUtteranceId = null
+        }
         notify(Status.STOPPED)
     }
 
     fun shutdown() {
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
-        initialized = false
-        queue.clear()
+        stop()
+        engine.shutdown()
+        synchronized(lock) {
+            initialized = false
+            initError = false
+            czechAvailable = false
+            queue.clear()
+            initCallbacks.clear()
+        }
     }
 
-    fun getStatusMap(): Map<String, Any> = mapOf(
-        "initializing" to (!initialized && !initError),
-        "ready" to (initialized && czechAvailable && !initError),
-        "czechAvailable" to czechAvailable,
-        "failed" to initError,
-        "stopped" to (!speaking)
-    )
+    fun setScreenReaderActive(active: Boolean) {
+        synchronized(lock) {
+            if (screenReaderActive == active) return
+            screenReaderActive = active
+        }
+        if (active) stop()
+    }
+
+    fun getMode(): String = mode
+
+    fun isScreenReaderActive(): Boolean = screenReaderActive
+
+    fun getStatusMap(): Map<String, Any> = synchronized(lock) {
+        mapOf(
+            "initializing" to (!initialized && !initError),
+            "ready" to (initialized && czechAvailable && !initError),
+            "czechAvailable" to czechAvailable,
+            "failed" to initError,
+            "stopped" to (!speaking),
+            "mode" to mode,
+            "screenReaderActive" to screenReaderActive,
+        )
+    }
 }
