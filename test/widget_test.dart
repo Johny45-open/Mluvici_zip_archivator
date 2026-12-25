@@ -8,14 +8,62 @@ import 'package:mluvici_zip_archivator/services/announcement_service.dart';
 
 void main() {
   late List<MethodCall> zipCalls;
+  late List<MethodCall> safCalls;
   late List<MethodCall> ttsCalls;
 
   Future<void> install(WidgetTester tester) async {
     zipCalls = [];
+    safCalls = [];
     ttsCalls = [];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('mluvici_zip/zip'),
-      (call) async { zipCalls.add(call); return null; },
+      (call) async {
+        zipCalls.add(call);
+        if (call.method == 'createZip') return 'op-test';
+        return null;
+      },
+    );
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('mluvici_zip/saf'),
+      (call) async {
+        safCalls.add(call);
+        switch (call.method) {
+          case 'pickFiles':
+            return <dynamic>[
+              <String, dynamic>{
+                'uri': 'content://file/document/1',
+                'name': 'dokument.txt',
+                'size': 1024,
+                'isDir': false,
+              },
+              <String, dynamic>{
+                'uri': 'content://file/document/2',
+                'name': 'foto.jpg',
+                'size': 2048,
+                'isDir': false,
+              },
+            ];
+          case 'pickFolder':
+            return <String, dynamic>{
+              'treeUri': 'content://tree/document/1',
+              'entries': <dynamic>[
+                <String, dynamic>{
+                  'uri': 'content://file/document/3',
+                  'name': 'složka/pod.txt',
+                  'size': 512,
+                  'isDir': false,
+                },
+              ],
+            };
+          case 'pickSaveFile':
+            return <String, dynamic>{
+              'uri': 'content://file/document/output.zip',
+              'name': 'archiv.zip',
+            };
+          default:
+            return null;
+        }
+      },
     );
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('mluvici_zip/tts'),
@@ -139,6 +187,131 @@ void main() {
     expect(speaks, contains('Operace dokončena.'));
     expect(speaks, contains('Chyba operace: selhalo.'));
     expect(speaks, contains('Operace zrušena.'));
+  });
+
+  testWidgets('Vybrat soubory zobrazí položky v seznamu', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat soubory'));
+    await tester.pump();
+    expect(safCalls.last.method, 'pickFiles');
+    await tester.pumpAndSettle();
+    expect(find.text('dokument.txt'), findsOneWidget);
+    expect(find.text('foto.jpg'), findsOneWidget);
+  });
+
+  testWidgets('Vybrat složku zobrazí položky ze stromu', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat složku'));
+    await tester.pump();
+    expect(safCalls.last.method, 'pickFolder');
+    await tester.pumpAndSettle();
+    expect(find.text('pod.txt'), findsOneWidget);
+  });
+
+  testWidgets('Odebrání položky ze seznamu', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat soubory'));
+    await tester.pumpAndSettle();
+    expect(find.text('dokument.txt'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.delete).first);
+    await tester.pump();
+    expect(find.text('dokument.txt'), findsNothing);
+  });
+
+  testWidgets('Tlačítko Vytvořit ZIP archiv je disabled bez položek', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    final button = find.text('Vytvořit ZIP archiv');
+    expect(button, findsOneWidget);
+    expect(tester.widget<ElevatedButton>(button).onPressed, isNull);
+  });
+
+  testWidgets('Tlačítko Vytvořit ZIP archiv je disabled bez cíle', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat soubory'));
+    await tester.pumpAndSettle();
+    final button = find.text('Vytvořit ZIP archiv');
+    expect(tester.widget<ElevatedButton>(button).onPressed, isNull);
+  });
+
+  testWidgets('Tlačítko Vytvořit ZIP archiv je aktivní s položkami i cílem', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat soubory'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Vybrat umístění'));
+    await tester.pumpAndSettle();
+    final button = find.text('Vytvořit ZIP archiv');
+    expect(tester.widget<ElevatedButton>(button).onPressed, isNotNull);
+  });
+
+  testWidgets('Vytvořit ZIP archiv volá createZip se správnými parametry', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat soubory'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Vybrat umístění'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Vytvořit ZIP archiv'));
+    await tester.pump();
+    expect(zipCalls.last.method, 'createZip');
+    final entries = zipCalls.last.arguments['entries'] as List;
+    expect(entries.length, 2);
+    expect(zipCalls.last.arguments['outputUri'], 'content://file/document/output.zip');
+  });
+
+  testWidgets('Create zip vrací operationId a cancellable', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat soubory'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Vybrat umístění'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Vytvořit ZIP archiv'));
+    await tester.pump();
+    expect(zipCalls.last.method, 'createZip');
+    expect(find.byIcon(Icons.stop), findsOneWidget);
+  });
+
+  testWidgets('České sémantické popisky pro všechny ovládací prvky', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    expect(find.bySemanticsLabel('Vybrat soubory'), findsOneWidget);
+    expect(find.bySemanticsLabel('Vybrat složku'), findsOneWidget);
+    expect(find.bySemanticsLabel('Vybrat umístění'), findsOneWidget);
+    expect(find.bySemanticsLabel('Vytvořit ZIP archiv'), findsOneWidget);
+    expect(find.bySemanticsLabel('Zrušit operaci'), findsNothing);
+  });
+
+  testWidgets('Zrušení operace pomocí operationId', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat soubory'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Vybrat umístění'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Vytvořit ZIP archiv'));
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.stop));
+    await tester.pump();
+    expect(zipCalls.last.method, 'cancel');
+    expect(zipCalls.last.arguments['operationId'], 'op-test');
+  });
+
+  testWidgets('Změna názvu archivu resetuje cíl', (tester) async {
+    await install(tester);
+    await tester.pumpWidget(MaterialApp(home: HomeScreen()));
+    await tester.tap(find.text('Vybrat umístění'));
+    await tester.pumpAndSettle();
+    expect(find.text('Cíl: archiv.zip'), findsOneWidget);
+    final field = find.byType(TextField).first;
+    await tester.enterText(field, 'novy_nazev.zip');
+    await tester.pump();
+    expect(find.text('Cíl: archiv.zip'), findsNothing);
   });
 }
 

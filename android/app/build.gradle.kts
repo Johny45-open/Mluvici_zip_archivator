@@ -60,4 +60,6 @@ dependencies {
 }
 
 dependencies { testImplementation("junit:junit:4.13.2") }
+dependencies { testImplementation("org.robolectric:robolectric:4.11.1") }
+dependencies { testImplementation("androidx.test:core:1.5.0") }
 

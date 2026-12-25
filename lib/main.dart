@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'services/announcement_service.dart';
 
 const _zip = MethodChannel('mluvici_zip/zip');
+const _saf = MethodChannel('mluvici_zip/saf');
 const _events = EventChannel('mluvici_zip/events');
 class ConflictEvent {
   final String operationId;
@@ -130,24 +131,35 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final Set<String> _cancelledOperations = <String>{};
   late final AnnouncementService _announcement;
 
+  final List<Map<String, dynamic>> _selectedItems = [];
+  String? _outputUri;
+  String _outputName = 'archiv.zip';
+  String? _currentOperationId;
+  late final TextEditingController _nameController;
+
   @override
   void initState() {
     super.initState();
     _announcement = AnnouncementService.instance;
+    _nameController = TextEditingController(text: _outputName);
     WidgetsBinding.instance.addObserver(this);
     final s = widget.eventStream ?? _events.receiveBroadcastStream();
     s.listen((e) {
       try {
         final m = Map<String, dynamic>.from(e as Map);
+        final String opId = m['operationId'] is String ? m['operationId'] : '';
+        if (opId != '' && _currentOperationId != null && opId != _currentOperationId) return;
         _announcement.handleZipEvent(m);
         if (m['status'] == 'conflict') {
-          final opId = m['operationId'].toString();
           if (_cancelledOperations.contains(opId)) return;
-          final ev = ConflictEvent(opId, m['conflictId'].toString(), m['path'].toString(), m['existingPath'].toString(), m['isDir'] == true);
+          final String conflictId = m['conflictId'] is String ? m['conflictId'] : '';
+          final String path = m['path'] is String ? m['path'] : '';
+          final String existingPath = m['existingPath'] is String ? m['existingPath'] : '';
+          final ev = ConflictEvent(opId, conflictId, path, existingPath, m['isDir'] == true);
           setState(() { if (!_queue.any((x) => x.conflictId == ev.conflictId)) _queue.add(ev); _busy = true; });
           _openConflictDialog(ev);
         } else {
-          setState(() { _status = m['status']?.toString() ?? _status; if (m['status'] == 'completed' || m['status'] == 'cancelled' || m['status'] == 'error') _busy = false; });
+          setState(() { _status = m['status']?.toString() ?? _status; if (m['status'] == 'completed' || m['status'] == 'cancelled' || m['status'] == 'error') { _busy = false; _currentOperationId = null; } });
         }
       } catch (_) {}
     });
@@ -165,7 +177,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     } else if (result is CancelOperationResult) {
       _cancelledOperations.add(ev.operationId);
       try { await _zip.invokeMethod('cancel', {'operationId': ev.operationId}); } catch (_) {}
-      setState(() { _status = 'Operace zrušena'; _busy = false; _queue.removeWhere((x) => x.operationId == ev.operationId); });
+      setState(() { _status = 'Operace zrušena'; _busy = false; _currentOperationId = null; _queue.removeWhere((x) => x.operationId == ev.operationId); });
       return;
     }
     setState(() { _queue.removeWhere((x) => x.conflictId == ev.conflictId); if (_queue.isEmpty) _busy = false; });
@@ -181,8 +193,127 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _pickFiles() async {
+    try {
+      final result = await _saf.invokeMethod<List<dynamic>>('pickFiles');
+      final items = (result ?? <dynamic>[]).cast<Map<dynamic, dynamic>>();
+      setState(() {
+        for (final item in items) {
+          final uri = item['uri'] as String?;
+          if (uri == null || _selectedItems.any((x) => x['uri'] == uri)) continue;
+          _selectedItems.add({
+            'uri': uri,
+            'name': item['name'] as String? ?? 'neznámý soubor',
+            'size': item['size'] as int? ?? 0,
+            'isDir': item['isDir'] as bool? ?? false,
+          });
+        }
+        _status = '${_selectedItems.length} položek vybráno';
+      });
+      _announcement.speak('Vybrány ${_selectedItems.length} položky.');
+    } catch (e) {
+      setState(() => _status = 'Chyba výběru souborů');
+      _announcement.speak('Chyba při výběru souborů.', priority: AnnouncePriority.high);
+    }
+  }
+
+  Future<void> _pickFolder() async {
+    try {
+      final result = await _saf.invokeMethod<Map<dynamic, dynamic>>('pickFolder');
+      if (result == null) return;
+      final entries = (result['entries'] as List<dynamic>?) ?? <dynamic>[];
+      setState(() {
+        for (final entry in entries) {
+          final map = entry as Map<dynamic, dynamic>;
+          final uri = map['uri'] as String?;
+          if (uri == null || _selectedItems.any((x) => x['uri'] == uri)) continue;
+          _selectedItems.add({
+            'uri': uri,
+            'name': map['name'] as String? ?? 'neznámá položka',
+            'size': map['size'] as int? ?? 0,
+            'isDir': map['isDir'] as bool? ?? false,
+          });
+        }
+        _status = '${_selectedItems.length} položek vybráno';
+      });
+      _announcement.speak('Vybrány ${_selectedItems.length} položky.');
+    } catch (e) {
+      setState(() => _status = 'Chyba výběru složky');
+      _announcement.speak('Chyba při výběru složky.', priority: AnnouncePriority.high);
+    }
+  }
+
+  Future<void> _pickSaveLocation() async {
+    try {
+      final result = await _saf.invokeMethod<Map<dynamic, dynamic>>('pickSaveFile', {'suggestedName': _outputName});
+      if (result == null) return;
+      final uri = result['uri'] as String?;
+      final name = result['name'] as String?;
+      if (uri == null) return;
+      setState(() {
+        _outputUri = uri;
+        _outputName = name ?? _outputName;
+        _nameController.text = _outputName;
+        _status = 'Cílový soubor: $_outputName';
+      });
+      _announcement.speak('Cílový soubor nastaven na $_outputName.');
+    } catch (e) {
+      setState(() => _status = 'Chyba výběru umístění');
+      _announcement.speak('Chyba při výběru cílového umístění.', priority: AnnouncePriority.high);
+    }
+  }
+
+  void _removeItem(int index) {
+    setState(() {
+      _selectedItems.removeAt(index);
+      _status = '${_selectedItems.length} položek vybráno';
+    });
+    _announcement.speak('Položka odstraněna ze seznamu.');
+  }
+
+  Future<void> _createZip() async {
+    if (_selectedItems.isEmpty || _outputUri == null) return;
+    final entries = _selectedItems.map((e) => {
+      'uri': e['uri'],
+      'name': e['name'],
+      'size': e['size'],
+      'isDir': e['isDir'],
+    }).toList();
+    try {
+      final opId = await _zip.invokeMethod<String>('createZip', {
+        'entries': entries,
+        'outputUri': _outputUri,
+      });
+      setState(() {
+        _currentOperationId = opId;
+        _busy = true;
+        _status = 'Archivace spuštěna';
+      });
+      _announcement.speak('Zahajuji vytvoření archivu.', priority: AnnouncePriority.high);
+    } catch (e) {
+      setState(() => _status = 'Chyba spuštění archivace');
+      _announcement.speak('Chyba při spuštění archivace.', priority: AnnouncePriority.high);
+    }
+  }
+
+  Future<void> _cancelOperation() async {
+    if (_currentOperationId == null) return;
+    _cancelledOperations.add(_currentOperationId!);
+    try { await _zip.invokeMethod('cancel', {'operationId': _currentOperationId}); } catch (_) {}
+    setState(() { _status = 'Operace zrušena'; _busy = false; _currentOperationId = null; });
+  }
+
+  String _formatSize(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1048576) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / 1048576).toStringAsFixed(1)} MB';
+  }
+
+  bool get _canCreate => _selectedItems.isNotEmpty && _outputUri != null && !_busy;
+
   @override
   void dispose() {
+    _nameController.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -200,20 +331,88 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Widget build(BuildContext c) {
     return Scaffold(
       appBar: AppBar(title: const Text('Mluvící ZIP archivátor')),
-      body: Stack(children: [
-        Padding(padding: const EdgeInsets.all(16), child: Text(_status)),
-        if (_busy) Center(child: _busy ? const Text('Zpracování...') : null),
-      ]),
-      floatingActionButton: _busy ? FloatingActionButton(onPressed: () => _cancelOperation(), child: const Icon(Icons.stop), tooltip: 'Zrušit operaci') : null,
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const Text('Vybrané položky:', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          Expanded(
+            child: _selectedItems.isEmpty
+                ? const Center(child: Text('Žádné položky vybrány.'))
+                : ListView.builder(
+                    itemCount: _selectedItems.length,
+                    itemBuilder: (ctx, i) {
+                      final item = _selectedItems[i];
+                      return ListTile(
+                        leading: const Icon(Icons.insert_drive_file),
+                        title: Text(item['name'], semanticsLabel: 'Soubor ${item['name']}'),
+                        subtitle: Text('${_formatSize(item['size'])} ${item['isDir'] ? '(složka)' : ''}'),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete),
+                          tooltip: 'Odebrat ${item['name']}',
+                          onPressed: () => _removeItem(i),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          const SizedBox(height: 16),
+          Row(children: [
+            Expanded(child: ElevatedButton.icon(
+              icon: const Icon(Icons.attach_file),
+              label: const Text('Vybrat soubory'),
+              onPressed: _busy ? null : _pickFiles,
+            )),
+            const SizedBox(width: 8),
+            Expanded(child: ElevatedButton.icon(
+              icon: const Icon(Icons.create_new_folder),
+              label: const Text('Vybrat složku'),
+              onPressed: _busy ? null : _pickFolder,
+            )),
+          ]),
+          const SizedBox(height: 16),
+          const Text('Název archivu:', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _nameController,
+            decoration: const InputDecoration(
+              border: OutlineInputBorder(),
+              hintText: 'archiv.zip',
+            ),
+            onChanged: (v) {
+              _outputName = v;
+              if (_outputUri != null && v.isNotEmpty) {
+                setState(() { _outputUri = null; _status = 'Vyberte prosím cílové umístění znovu'; });
+                _announcement.speak('Po změně názvu je nutné vybrat cílové umístění znovu.');
+              }
+            },
+          ),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: ElevatedButton.icon(
+              icon: const Icon(Icons.save),
+              label: const Text('Vybrat umístění'),
+              onPressed: _busy ? null : _pickSaveLocation,
+            )),
+          ]),
+          if (_outputUri != null) ...[
+            const SizedBox(height: 8),
+            Text('Cíl: $_outputName', semanticsLabel: 'Cílový soubor $_outputName'),
+          ],
+          const SizedBox(height: 16),
+          ElevatedButton.icon(
+            icon: const Icon(Icons.create),
+            label: const Text('Vytvořit ZIP archiv'),
+            onPressed: _canCreate ? _createZip : null,
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(_status, semanticsLabel: _status),
+          ),
+        ]),
+      ),
+      floatingActionButton: _busy ? FloatingActionButton(onPressed: _cancelOperation, tooltip: 'Zrušit operaci', child: const Icon(Icons.stop)) : null,
     );
-  }
-
-  Future<void> _cancelOperation() async {
-    if (_queue.isEmpty) return;
-    final opId = _queue.first.operationId;
-    _cancelledOperations.add(opId);
-    try { await _zip.invokeMethod('cancel', {'operationId': opId}); } catch (_) {}
-    setState(() { _status = 'Operace zrušena'; _busy = false; _queue.removeWhere((x) => x.operationId == opId); });
   }
 }
 
@@ -223,11 +422,4 @@ void main() async {
   runApp(const ProviderScope(child: MyApp()));
 }
 
-class MyApp extends StatelessWidget { const MyApp({super.key}); @override Widget build(BuildContext c) => MaterialApp(title:'Mluvící ZIP archivátor', home: const HomeScreen()); }
-
-
-
-
-
-
-
+class MyApp extends StatelessWidget { const MyApp({super.key}); @override Widget build(BuildContext c) => MaterialApp(home: const HomeScreen(), title: 'Mluvící ZIP archivátor'); }

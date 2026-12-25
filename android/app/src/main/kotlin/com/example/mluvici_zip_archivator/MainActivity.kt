@@ -6,8 +6,12 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     private val safChannel = "mluvici_zip/saf"
@@ -32,8 +36,27 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, safChannel).setMethodCallHandler { call, result ->
             when (call.method) {
-                "pickFiles" -> { pendingResult = result; startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true) }, 1001) }
-                "pickFolder" -> { pendingResult = result; startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1002) }
+                "pickFiles" -> {
+                    pendingResult = result
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }, 1001)
+                }
+                "pickFolder" -> {
+                    pendingResult = result
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1002)
+                }
+                "pickSaveFile" -> {
+                    val suggested = call.argument<String>("suggestedName") ?: "archiv.zip"
+                    pendingResult = result
+                    startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_TITLE, suggested)
+                    }, 1003)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -41,6 +64,26 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "cancel" -> { service?.cancel(); result.success(null) }
                 "resolveConflict" -> { service?.resolveConflict(call.argument<String>("operationId") ?: "", call.argument<String>("conflictId") ?: "", call.argument<String>("choice") ?: "", call.argument<String>("newEntryName")); result.success(null) }
+                "createZip" -> {
+                    val entries = call.argument<List<Map<String, Any?>>>("entries") ?: emptyList()
+                    val outputUri = call.argument<String>("outputUri") ?: ""
+                    if (entries.isEmpty() || outputUri.isEmpty()) {
+                        result.error("invalid_args", "entries and outputUri are required", null)
+                    } else {
+                        val zipEntries = entries.map { e ->
+                            ZipEntryInput(
+                                name = e["name"] as? String ?: "",
+                                size = (e["size"] as? Number)?.toLong() ?: 0L,
+                                open = { contentResolver.openInputStream(Uri.parse(e["uri"] as? String ?: "")) ?: throw IllegalStateException("cannot open input stream for ${e["uri"]}") },
+                                isDir = e["isDir"] == true
+                            )
+                        }
+                        CoroutineScope(Dispatchers.IO).launch {
+                            service?.startCreateToUri(zipEntries, outputUri, contentResolver)
+                        }
+                        result.success(null)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -112,9 +155,12 @@ class MainActivity : FlutterActivity() {
         if (resultCode != Activity.RESULT_OK || data == null) { res?.success(null); return }
         when (requestCode) {
             1001 -> {
-                val uris = mutableListOf<String>()
-                data.data?.let { uri -> try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}; uris.add(uri.toString()) }
-                data.clipData?.let { cd -> for (i in 0 until cd.itemCount) { val uri = cd.getItemAt(i).uri; try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}; uris.add(uri.toString()) } }
+                val uris = mutableListOf<Map<String, Any?>>()
+                data.data?.let { uri ->
+                    try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                    uris.add(entryMap(uri))
+                }
+                data.clipData?.let { cd -> for (i in 0 until cd.itemCount) { val uri = cd.getItemAt(i).uri; try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}; uris.add(entryMap(uri)) } }
                 res?.success(uris)
             }
             1002 -> {
@@ -127,7 +173,32 @@ class MainActivity : FlutterActivity() {
                     runOnUiThread { res?.success(mapOf("treeUri" to treeUri.toString(), "entries" to entries)) }
                 }.start()
             }
+            1003 -> {
+                val uri = data.data
+                if (uri == null) { res?.success(null); return }
+                try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                val name = data.clipData?.let { cd -> cd.getItemAt(0).uri?.lastPathSegment ?: uri.lastPathSegment ?: "archiv.zip" }
+                    ?: uri.lastPathSegment ?: "archiv.zip"
+                res?.success(mapOf("uri" to uri.toString(), "name" to name))
+            }
         }
+    }
+
+    private fun entryMap(uri: Uri): Map<String, Any?> {
+        val name = uri.lastPathSegment ?: uri.toString().substringAfterLast("/", "soubor")
+        var size = 0L
+        var isDir = false
+        try {
+            val cursor = contentResolver.query(uri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE), null, null, null)
+            cursor?.use {
+                if (it.moveToFirst()) {
+                    val mime = it.getString(1) ?: ""
+                    isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                    size = if (it.isNull(2)) 0L else it.getLong(2)
+                }
+            }
+        } catch (_: Exception) {}
+        return mapOf("uri" to uri.toString(), "name" to name, "size" to size, "isDir" to isDir)
     }
 
     private fun collectTree(root: Uri, node: Uri, path: String, out: MutableList<Map<String, Any>>) {

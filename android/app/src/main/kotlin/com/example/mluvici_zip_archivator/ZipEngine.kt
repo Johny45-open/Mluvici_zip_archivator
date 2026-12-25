@@ -16,10 +16,11 @@ data class ZipConflict(val existingPath: String, val newPath: String, val isDir:
 
 interface FileMover { fun move(src: File, dst: File): Boolean }
 
-class ZipEngine(private val workDir: File, private val mover: FileMover = object : FileMover { override fun move(src: File, dst: File): Boolean = try { android.system.Os.rename(src.absolutePath, dst.absolutePath); true } catch (e: Exception) { false } }) {
+class ZipEngine(internal val workDir: File, private val mover: FileMover = object : FileMover { override fun move(src: File, dst: File): Boolean = try { android.system.Os.rename(src.absolutePath, dst.absolutePath); true } catch (e: Exception) { false } }) {
     @Volatile private var cancelled = false
     fun cancel() { cancelled = true }
     fun reset() { cancelled = false }
+    fun cancelledCheck(): Boolean = cancelled
 
     interface ProgressCallback { fun onProgress(percent: Int) }
 
