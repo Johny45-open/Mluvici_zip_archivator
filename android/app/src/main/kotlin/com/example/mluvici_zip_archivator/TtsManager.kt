@@ -207,7 +207,6 @@ class TtsManager internal constructor(private val engine: TtsEngine) {
             speaking = false
             if (currentUtteranceId == id) currentUtteranceId = null
             notifyLocked(Status.ERROR)
-            processQueueLocked()
             return false
         }
         return true
@@ -231,7 +230,6 @@ class TtsManager internal constructor(private val engine: TtsEngine) {
                 if (currentUtteranceId == id) currentUtteranceId = null
             }
             notify(Status.ERROR)
-            processQueue()
             return
         }
     }

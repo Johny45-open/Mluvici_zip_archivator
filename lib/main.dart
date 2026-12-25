@@ -201,7 +201,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return Scaffold(
       appBar: AppBar(title: const Text('Mluvící ZIP archivátor')),
       body: Stack(children: [
-        Padding(padding: const EdgeInsets.all(16), child: Semantics(liveRegion: true, child: Text(_status))),
+        Padding(padding: const EdgeInsets.all(16), child: Text(_status)),
         if (_busy) Center(child: _busy ? const Text('Zpracování...') : null),
       ]),
       floatingActionButton: _busy ? FloatingActionButton(onPressed: () => _cancelOperation(), child: const Icon(Icons.stop), tooltip: 'Zrušit operaci') : null,

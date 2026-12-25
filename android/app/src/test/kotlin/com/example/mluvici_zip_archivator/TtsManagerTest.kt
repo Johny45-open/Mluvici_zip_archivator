@@ -224,4 +224,49 @@ class TtsManagerTest {
         assertTrue(engine.shutdownCalled)
         assertFalse(tm.speak("po shutdownu"))
     }
+
+    @Test fun speakRejectedWhenScreenReaderActive() {
+        tm.initialize { }
+        tm.setScreenReaderActive(true)
+        assertFalse(tm.speak("text s cteckou"))
+        assertTrue(engine.spokenTexts.isEmpty())
+    }
+
+    @Test fun setScreenReaderActiveStopsTts() {
+        tm.initialize { }
+        tm.speak("a")
+        tm.speak("b")
+        assertFalse(engine.stopCalled)
+        tm.setScreenReaderActive(true)
+        assertTrue(engine.stopCalled)
+    }
+
+    @Test fun setScreenReaderActiveFalseResumesTts() {
+        tm.initialize { }
+        tm.setScreenReaderActive(true)
+        assertFalse(tm.speak("bez ctecky"))
+        tm.setScreenReaderActive(false)
+        assertTrue(tm.speak("s ctecky vypnuto"))
+        assertEquals(listOf("s ctecky vypnuto"), engine.spokenTexts)
+    }
+
+    @Test fun statusMapContainsExpectedKeys() {
+        tm.initialize { }
+        val map = tm.getStatusMap()
+        assertTrue(map.containsKey("ready"))
+        assertTrue(map.containsKey("czechAvailable"))
+        assertTrue(map.containsKey("failed"))
+        assertTrue(map.containsKey("stopped"))
+        assertTrue(map.containsKey("mode"))
+        assertTrue(map.containsKey("screenReaderActive"))
+        assertEquals("auto", map["mode"])
+    }
+
+    @Test fun reinitializeAfterShutdownWorks() {
+        tm.initialize { }
+        tm.shutdown()
+        assertFalse(tm.speak("po shutdownu"))
+        tm.initialize { }
+        assertTrue(tm.speak("po reinit"))
+    }
 }

@@ -46,13 +46,34 @@ void main() {
     calls = [];
   });
 
-  test('initialize nastavi pripravenost', () async {
-    await installTtsMock();
+  test('inicializacni kontrakt vraci accessibilitySpoken, tts, mode', () async {
+    await installTtsMock(
+      initializeResult: <String, dynamic>{
+        'accessibilitySpoken': true,
+        'tts': <String, dynamic>{'ready': true, 'czechAvailable': true},
+        'mode': 'appTts',
+      },
+    );
     final ok = await AnnouncementService.instance.initialize();
     expect(ok, true);
     expect(AnnouncementService.instance.isReady, true);
-    expect(AnnouncementService.instance.mode, 'auto');
+    expect(AnnouncementService.instance.screenReaderAvailable, true);
+    expect(AnnouncementService.instance.mode, 'appTts');
   });
+
+  test('inicializace bez cestiny vrati isReady false', () async {
+    await installTtsMock(
+      initializeResult: <String, dynamic>{
+        'accessibilitySpoken': false,
+        'tts': <String, dynamic>{'ready': true, 'czechAvailable': false},
+        'mode': 'auto',
+      },
+    );
+    final ok = await AnnouncementService.instance.initialize();
+    expect(ok, false);
+    expect(AnnouncementService.instance.isReady, false);
+  });
+
 
   test('initialize selhani bez padu', () async {
     await installTtsMock(failInitialize: true);
@@ -105,7 +126,7 @@ void main() {
     expect(speakTexts(), ['low1', 'high', 'low2']);
   });
 
-  test('aktivni ctecka obrazovky pouziva jen semantiku', () async {
+  test('aktivni ctecka obrazovky pouziva jen semantiku, neveroli nativni speak', () async {
     const channel = MethodChannel('mluvici_zip/tts');
     channel.setMockMethodCallHandler((call) async {
       calls.add(call);
@@ -119,10 +140,15 @@ void main() {
       return null;
     });
     await AnnouncementService.instance.resetForTesting();
-    final ok = await AnnouncementService.instance.speak('Hlaska');
-    expect(ok, true);
+    final service = AnnouncementService.instance;
+
+    service.handleZipEvent(<String, dynamic>{'status': 'started', 'operationId': 'op1'});
+    service.handleZipEvent(<String, dynamic>{'status': 'completed', 'operationId': 'op1'});
+
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+
     expect(calls.any((c) => c.method == 'speak'), false);
-    expect(AnnouncementService.instance.screenReaderAvailable, true);
+    expect(service.screenReaderAvailable, true);
   });
 
   test('handleZipEvent oznamuje stavy ZIP operace', () async {

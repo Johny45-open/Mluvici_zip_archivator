@@ -1,5 +1,6 @@
 package com.example.mluvici_zip_archivator
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -41,5 +42,29 @@ class AccessibilityDetectorTest {
         val detector = AccessibilityDetector(FakeProvider())
         detector.start()
         detector.stop()
+    }
+
+    @Test fun refreshNotifiesListenerWithCurrentState() {
+        val provider = FakeProvider().apply { count = 0 }
+        val detector = AccessibilityDetector(provider)
+        var lastState: Boolean? = null
+        detector.addStateListener { lastState = it }
+        detector.refresh()
+        assertEquals(false, lastState)
+
+        provider.count = 2
+        detector.refresh()
+        assertEquals(true, lastState)
+    }
+
+    @Test fun removeStateListenerStopsNotifications() {
+        val provider = FakeProvider()
+        val detector = AccessibilityDetector(provider)
+        var notified = false
+        val listener: (Boolean) -> Unit = { notified = true }
+        detector.addStateListener(listener)
+        detector.removeStateListener(listener)
+        detector.refresh()
+        assertFalse(notified)
     }
 }

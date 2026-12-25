@@ -91,10 +91,6 @@ class AnnouncementService {
     if (!_initialized) {
       await initialize();
     }
-    if (_screenReaderAvailable) {
-      _semanticsAnnounce(text);
-      return true;
-    }
     if (interrupt) {
       _queue.clear();
       _announcing = false;
@@ -103,7 +99,7 @@ class AnnouncementService {
         await _tts.invokeMethod('stop');
       } catch (_) {}
     }
-    if (!_ready || !_czechAvailable) return false;
+    if (!_screenReaderAvailable && (!_ready || !_czechAvailable)) return false;
     _queue.add(_Announcement(text, priority));
     return _drain();
   }

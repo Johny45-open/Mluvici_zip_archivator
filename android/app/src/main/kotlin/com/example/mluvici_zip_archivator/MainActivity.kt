@@ -26,6 +26,10 @@ class MainActivity : FlutterActivity() {
         ttsManager = TtsManager(this)
         accessibilityDetector = AccessibilityDetector(this)
 
+        accessibilityDetector?.addStateListener { active ->
+            ttsManager?.setScreenReaderActive(active)
+        }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, safChannel).setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickFiles" -> { pendingResult = result; startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*"; putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true) }, 1001) }
@@ -49,12 +53,19 @@ class MainActivity : FlutterActivity() {
             val ad = accessibilityDetector!!
             when (call.method) {
                 "initialize" -> tm.initialize { status ->
-                    if (!destroyed) result.success(mapOf("status" to status.name, "info" to tm.getStatusMap()))
+                    if (!destroyed) result.success(mapOf(
+                        "status" to status.name,
+                        "accessibilitySpoken" to ad.hasSpokenService(),
+                        "tts" to tm.getStatusMap(),
+                        "mode" to tm.getMode()
+                    ))
                 }
                 "speak" -> {
                     val text = call.argument<String>("text") ?: ""
                     val priority = call.argument<Int>("priority") ?: 0
                     val interrupt = call.argument<Boolean>("interrupt") ?: false
+                    ad.refresh()
+                    tm.setScreenReaderActive(ad.hasSpokenService())
                     result.success(tm.speak(text, priority, interrupt))
                 }
                 "stop" -> { tm.stop(); result.success(null) }
